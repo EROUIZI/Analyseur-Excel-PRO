@@ -1,0 +1,722 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <title>Analyseur Excel PRO – Avancé</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+
+  <!-- React & ReactDOM -->
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+
+  <!-- Tailwind -->
+  <script src="https://cdn.tailwindcss.com"></script>
+
+  <!-- XLSX -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+</head>
+<body class="bg-slate-100">
+  <div id="root"></div>
+
+  <script>
+    const { useState } = React;
+
+    // --- Utilitaires d'analyse ---
+
+    function isExcelErrorValue(v) {
+      if (v == null) return false;
+      const s = String(v).toUpperCase();
+      return (
+        s.startsWith("#DIV/0!") ||
+        s.startsWith("#REF!") ||
+        s.startsWith("#N/A") ||
+        s.startsWith("#VALUE!") ||
+        s.startsWith("#NAME?") ||
+        s.startsWith("#NUM!")
+      );
+    }
+
+    function buildErrorSuggestion(formula) {
+      // XLSX ne met pas le "=" dans cell.f, donc on le rajoute pour l'affichage
+      const base = formula.startsWith("=") ? formula : "=" + formula;
+      // Suggestion générique : SI.EN / IFERROR
+      return {
+        description:
+          "Entourer la formule avec SIERREUR (Excel FR) ou IFERROR (Excel EN) pour éviter l'erreur.",
+        suggestionFR: "=SIERREUR(" + base.substring(1) + ";0)",
+        suggestionEN: "=IFERROR(" + base.substring(1) + ",0)",
+      };
+    }
+
+    function detectOptimization(formula) {
+      const f = formula.replace(/\s+/g, "").toUpperCase();
+      // Cas 1 : additions multiples simples type =A1+A2+A3
+      if (/^([A-Z]+\d+\+){2,}[A-Z]+\d+$/.test(f)) {
+        return {
+          type: "SOMME",
+          message:
+            "Plusieurs additions détectées. Utiliser SOMME() / SUM() sera plus lisible et plus performant.",
+          hint: "Exemple : =SOMME(A1:A5) au lieu de =A1+A2+A3+A4+A5",
+        };
+      }
+      // Cas 2 : trop de IF / SI imbriqués
+      const ifCount = (f.match(/IF\(/g) || []).length + (f.match(/SI\(/g) || []).length;
+      if (ifCount >= 3) {
+        return {
+          type: "SI.CONDITIONS",
+          message:
+            "Beaucoup de SI/IF imbriqués. Envisager SI.CONDITIONS() (FR) ou IFS() (EN) pour simplifier.",
+          hint: "Exemple : =SI.CONDITIONS(condition1;résultat1;condition2;résultat2;...)",
+        };
+      }
+      return null;
+    }
+
+    function analyzeWorkbook(workbook) {
+      const sheetsInfo = [];
+      const formulas = [];
+      const corrections = [];
+      const optimizations = [];
+      let totalFormulas = 0;
+      let totalCells = 0;
+      let errorCells = 0;
+
+      workbook.SheetNames.forEach((sheetName) => {
+        const sheet = workbook.Sheets[sheetName];
+        const range = XLSX.utils.decode_range(sheet["!ref"] || "A1:A1");
+
+        let sheetFormulas = 0;
+        let sheetCells = 0;
+        let sheetErrors = 0;
+
+        for (let R = range.s.r; R <= range.e.r; ++R) {
+          for (let C = range.s.c; C <= range.e.c; ++C) {
+            const address = XLSX.utils.encode_cell({ r: R, c: C });
+            const cell = sheet[address];
+            if (!cell) continue;
+
+            sheetCells++;
+            totalCells++;
+
+            const formula = cell.f ? String(cell.f) : null;
+            const valueStr = cell.v == null ? "" : String(cell.v);
+
+            if (formula) {
+              sheetFormulas++;
+              totalFormulas++;
+
+              const baseInfo = {
+                sheet: sheetName,
+                address,
+                formula,
+                value: valueStr,
+              };
+              formulas.push(baseInfo);
+
+              // Corrections : erreurs Excel dans la valeur
+              if (isExcelErrorValue(valueStr)) {
+                sheetErrors++;
+                errorCells++;
+                const sugg = buildErrorSuggestion(formula);
+                corrections.push({
+                  ...baseInfo,
+                  errorType: valueStr,
+                  message: "Erreur Excel détectée : " + valueStr,
+                  suggestion: sugg,
+                });
+              }
+
+              // Optimisations : heuristiques simples
+              const opt = detectOptimization(formula);
+              if (opt) {
+                optimizations.push({
+                  ...baseInfo,
+                  optType: opt.type,
+                  message: opt.message,
+                  hint: opt.hint,
+                });
+              }
+            } else {
+              // cellule sans formule mais peut contenir une erreur
+              if (isExcelErrorValue(valueStr)) {
+                sheetErrors++;
+                errorCells++;
+                corrections.push({
+                  sheet: sheetName,
+                  address,
+                  formula: "",
+                  value: valueStr,
+                  errorType: valueStr,
+                  message: "Erreur Excel détectée dans une cellule sans formule.",
+                  suggestion: null,
+                });
+              }
+            }
+          }
+        }
+
+        sheetsInfo.push({
+          name: sheetName,
+          cells: sheetCells,
+          formulas: sheetFormulas,
+          errors: sheetErrors,
+        });
+      });
+
+      const errorRate = totalCells > 0 ? errorCells / totalCells : 0;
+      let reliability = Math.max(0, 100 - Math.round(errorRate * 300));
+      if (totalFormulas === 0) reliability = 100;
+
+      return {
+        sheetCount: workbook.SheetNames.length,
+        sheetsInfo,
+        totalFormulas,
+        totalCells,
+        errorCells,
+        reliability,
+        formulas,
+        corrections,
+        optimizations,
+      };
+    }
+
+    function reliabilityLabel(score) {
+      if (score >= 90) return "Excellente fiabilité";
+      if (score >= 75) return "Bonne fiabilité";
+      if (score >= 50) return "Fiabilité moyenne";
+      if (score > 0) return "Nécessite attention";
+      return "Nécessite une revue complète";
+    }
+
+    function reliabilityColor(score) {
+      if (score >= 90) return "text-emerald-600";
+      if (score >= 75) return "text-lime-600";
+      if (score >= 50) return "text-amber-500";
+      return "text-rose-600";
+    }
+
+    const TABS = ["overview", "corrections", "optimizations", "formulas"];
+
+    function App() {
+      const [fileName, setFileName] = useState(null);
+      const [analysis, setAnalysis] = useState(null);
+      const [error, setError] = useState(null);
+      const [loading, setLoading] = useState(false);
+      const [activeTab, setActiveTab] = useState("overview");
+
+      function handleFile(e) {
+        const file = e.target.files[0];
+        if (!file) return;
+        setFileName(file.name);
+        setError(null);
+        setLoading(true);
+        setAnalysis(null);
+
+        const reader = new FileReader();
+        reader.onload = (ev) => {
+          try {
+            const data = new Uint8Array(ev.target.result);
+            const workbook = XLSX.read(data, { type: "array" });
+            const res = analyzeWorkbook(workbook);
+            setAnalysis(res);
+          } catch (err) {
+            console.error(err);
+            setError("Erreur lors de la lecture du fichier. Vérifie le format Excel.");
+          } finally {
+            setLoading(false);
+          }
+        };
+        reader.readAsArrayBuffer(file);
+      }
+
+      return React.createElement(
+        "div",
+        { className: "min-h-screen flex justify-center p-4 bg-slate-100" },
+        React.createElement(
+          "div",
+          { className: "w-full max-w-6xl bg-white shadow-xl rounded-3xl p-6 md:p-8" },
+
+          // HEADER
+          React.createElement(
+            "div",
+            { className: "flex items-center justify-between mb-6 gap-4" },
+            React.createElement(
+              "div",
+              { className: "flex items-center gap-3" },
+              React.createElement(
+                "div",
+                {
+                  className:
+                    "w-11 h-11 rounded-2xl bg-indigo-100 flex items-center justify-center",
+                },
+                React.createElement("span", { className: "text-2xl" }, "📊")
+              ),
+              React.createElement(
+                "div",
+                null,
+                React.createElement(
+                  "h1",
+                  { className: "text-2xl md:text-3xl font-bold text-indigo-700" },
+                  "Analyseur Excel PRO"
+                ),
+                React.createElement(
+                  "p",
+                  { className: "text-xs md:text-sm text-slate-500" },
+                  "Analyse complète \u2022 Corrections automatiques \u2022 Suggestions d'optimisation"
+                )
+              )
+            ),
+            React.createElement(
+              "button",
+              {
+                className:
+                  "px-4 py-2 text-xs md:text-sm rounded-xl bg-indigo-600 text-white font-medium shadow hover:bg-indigo-700 disabled:opacity-40",
+                onClick: () => alert("Export texte à implémenter (summary dans la console)."),
+                disabled: !analysis,
+              },
+              "Exporter le rapport"
+            )
+          ),
+
+          // AREA UPLOAD
+          React.createElement(
+            "label",
+            {
+              className:
+                "block border-2 border-dashed border-indigo-200 rounded-3xl py-10 px-4 text-center cursor-pointer hover:border-indigo-400 transition mb-6",
+            },
+            React.createElement(
+              "div",
+              { className: "flex flex-col items-center gap-3" },
+              React.createElement(
+                "div",
+                {
+                  className:
+                    "w-14 h-14 rounded-full bg-indigo-50 flex items-center justify-center",
+                },
+                React.createElement("span", { className: "text-3xl text-indigo-500" }, "⬆️")
+              ),
+              React.createElement(
+                "div",
+                null,
+                React.createElement(
+                  "p",
+                  { className: "font-semibold text-slate-800" },
+                  "Cliquez pour uploader votre fichier Excel"
+                ),
+                React.createElement(
+                  "p",
+                  { className: "text-xs text-slate-500 mt-1" },
+                  "Formats : .xlsx, .xlsm, .xls \u2022 Toutes les feuilles analysées \u2022 Formules + erreurs"
+                ),
+                fileName &&
+                  React.createElement(
+                    "p",
+                    { className: "text-xs text-indigo-600 mt-2" },
+                    "Fichier s\u00e9lectionn\u00e9 : ",
+                    React.createElement("span", { className: "font-medium" }, fileName)
+                  )
+              ),
+              React.createElement("input", {
+                type: "file",
+                className: "hidden",
+                accept: ".xlsx,.xlsm,.xls",
+                onChange: handleFile,
+              })
+            )
+          ),
+
+          loading &&
+            React.createElement(
+              "p",
+              { className: "text-sm text-slate-600 mb-4" },
+              "Analyse en cours..."
+            ),
+
+          error &&
+            React.createElement(
+              "p",
+              { className: "text-sm text-rose-600 mb-4" },
+              error
+            ),
+
+          analysis &&
+            React.createElement(
+              React.Fragment,
+              null,
+
+              // SCORE
+              React.createElement(
+                "div",
+                {
+                  className:
+                    "flex flex-col md:flex-row items-start md:items-center justify-between gap-4 mb-4",
+                },
+                React.createElement(
+                  "div",
+                  null,
+                  React.createElement(
+                    "p",
+                    { className: "text-xs text-emerald-600 font-semibold mb-1" },
+                    "Score de Fiabilit\u00e9"
+                  ),
+                  React.createElement(
+                    "div",
+                    { className: "flex items-baseline gap-2" },
+                    React.createElement(
+                      "span",
+                      {
+                        className:
+                          "text-4xl md:text-5xl font-extrabold " +
+                          reliabilityColor(analysis.reliability),
+                      },
+                      analysis.reliability,
+                      "%"
+                    ),
+                    React.createElement(
+                      "span",
+                      { className: "text-xs text-slate-500" },
+                      reliabilityLabel(analysis.reliability)
+                    )
+                  ),
+                  React.createElement(
+                    "p",
+                    { className: "text-[11px] text-slate-400 mt-1" },
+                    analysis.errorCells,
+                    " cellule(s) en erreur sur ",
+                    analysis.totalCells,
+                    " \u2022 ",
+                    analysis.corrections.length,
+                    " correction(s) potentielle(s) \u2022 ",
+                    analysis.optimizations.length,
+                    " optimisation(s) suggérée(s)"
+                  )
+                )
+              ),
+
+              // TABS
+              React.createElement(
+                "div",
+                {
+                  className:
+                    "inline-flex text-xs md:text-sm rounded-xl bg-slate-100 p-1 mb-4",
+                },
+                TABS.map((t) =>
+                  React.createElement(
+                    "button",
+                    {
+                      key: t,
+                      onClick: () => setActiveTab(t),
+                      className:
+                        "px-3 py-1.5 rounded-lg font-medium transition " +
+                        (activeTab === t
+                          ? "bg-white shadow text-indigo-600"
+                          : "text-slate-500 hover:text-slate-700"),
+                    },
+                    t === "overview" && "Vue d'ensemble",
+                    t === "corrections" && `Corrections (${analysis.corrections.length})`,
+                    t === "optimizations" &&
+                      `Optimisations (${analysis.optimizations.length})`,
+                    t === "formulas" &&
+                      `Formules (${analysis.formulas.length})`
+                  )
+                )
+              ),
+
+              // TAB CONTENT
+              activeTab === "overview" &&
+                React.createElement(
+                  "div",
+                  { className: "grid md:grid-cols-4 gap-3 text-sm mb-2" },
+                  React.createElement(
+                    "div",
+                    { className: "rounded-2xl bg-slate-50 p-3" },
+                    React.createElement(
+                      "p",
+                      { className: "text-xs text-slate-500" },
+                      "Feuilles"
+                    ),
+                    React.createElement(
+                      "p",
+                      { className: "text-xl font-semibold" },
+                      analysis.sheetCount
+                    )
+                  ),
+                  React.createElement(
+                    "div",
+                    { className: "rounded-2xl bg-slate-50 p-3" },
+                    React.createElement(
+                      "p",
+                      { className: "text-xs text-slate-500" },
+                      "Cellules analysées"
+                    ),
+                    React.createElement(
+                      "p",
+                      { className: "text-xl font-semibold" },
+                      analysis.totalCells
+                    )
+                  ),
+                  React.createElement(
+                    "div",
+                    { className: "rounded-2xl bg-slate-50 p-3" },
+                    React.createElement(
+                      "p",
+                      { className: "text-xs text-slate-500" },
+                      "Formules"
+                    ),
+                    React.createElement(
+                      "p",
+                      { className: "text-xl font-semibold" },
+                      analysis.totalFormulas
+                    )
+                  ),
+                  React.createElement(
+                    "div",
+                    { className: "rounded-2xl bg-slate-50 p-3" },
+                    React.createElement(
+                      "p",
+                      { className: "text-xs text-slate-500" },
+                      "Cellules en erreur"
+                    ),
+                    React.createElement(
+                      "p",
+                      { className: "text-xl font-semibold text-rose-600" },
+                      analysis.errorCells
+                    )
+                  )
+                ),
+              activeTab === "overview" &&
+                React.createElement(
+                  "div",
+                  { className: "mt-3 max-h-56 overflow-auto text-xs" },
+                  analysis.sheetsInfo.map((s, i) =>
+                    React.createElement(
+                      "div",
+                      {
+                        key: i,
+                        className:
+                          "flex justify-between items-center border-b border-slate-100 py-1.5",
+                      },
+                      React.createElement(
+                        "span",
+                        { className: "font-medium text-slate-700" },
+                        s.name
+                      ),
+                      React.createElement(
+                        "span",
+                        { className: "text-slate-500" },
+                        s.cells,
+                        " cellules \u2022 ",
+                        s.formulas,
+                        " formules \u2022 ",
+                        s.errors
+                          ? React.createElement(
+                              "span",
+                              { className: "text-rose-600" },
+                              s.errors,
+                              " erreur(s)"
+                            )
+                          : React.createElement(
+                              "span",
+                              { className: "text-emerald-600" },
+                              "aucune erreur"
+                            )
+                      )
+                    )
+                  )
+                ),
+
+              activeTab === "corrections" &&
+                React.createElement(
+                  "div",
+                  { className: "space-y-3 max-h-[420px] overflow-auto text-xs" },
+                  analysis.corrections.length === 0 &&
+                    React.createElement(
+                      "p",
+                      { className: "text-slate-500" },
+                      "Aucune erreur détectée dans les valeurs de cellules."
+                    ),
+                  analysis.corrections.map((c, i) =>
+                    React.createElement(
+                      "div",
+                      {
+                        key: i,
+                        className:
+                          "border border-rose-100 rounded-xl p-3 bg-rose-50/40",
+                      },
+                      React.createElement(
+                        "p",
+                        { className: "text-[11px] text-rose-600 font-semibold mb-1" },
+                        c.sheet,
+                        " \u00b7 ",
+                        c.address,
+                        " \u00b7 ",
+                        c.errorType
+                      ),
+                      c.formula &&
+                        React.createElement(
+                          "div",
+                          { className: "mb-1" },
+                          React.createElement(
+                            "p",
+                            { className: "text-[11px] text-slate-500" },
+                            "Formule actuelle"
+                          ),
+                          React.createElement(
+                            "pre",
+                            {
+                              className:
+                                "bg-white rounded-lg px-2 py-1 border border-slate-100 overflow-x-auto",
+                            },
+                            "=" + c.formula
+                          )
+                        ),
+                      c.suggestion &&
+                        React.createElement(
+                          "div",
+                          {
+                            className:
+                              "mt-1 rounded-lg bg-emerald-50 border border-emerald-100 px-2 py-1.5",
+                          },
+                          React.createElement(
+                            "p",
+                            {
+                              className:
+                                "text-[11px] text-emerald-700 font-semibold mb-1",
+                            },
+                            "Suggestion"
+                          ),
+                          React.createElement(
+                            "p",
+                            { className: "mb-1" },
+                            c.suggestion.description
+                          ),
+                          React.createElement(
+                            "pre",
+                            { className: "bg-white rounded px-2 py-1 mb-1" },
+                            c.suggestion.suggestionFR,
+                            " ",
+                            "(FR)"
+                          ),
+                          React.createElement(
+                            "pre",
+                            { className: "bg-white rounded px-2 py-1" },
+                            c.suggestion.suggestionEN,
+                            " ",
+                            "(EN)"
+                          )
+                        )
+                    )
+                  )
+                ),
+
+              activeTab === "optimizations" &&
+                React.createElement(
+                  "div",
+                  { className: "space-y-3 max-h-[420px] overflow-auto text-xs" },
+                  analysis.optimizations.length === 0 &&
+                    React.createElement(
+                      "p",
+                      { className: "text-slate-500" },
+                      "Aucune optimisation évidente détectée."
+                    ),
+                  analysis.optimizations.map((o, i) =>
+                    React.createElement(
+                      "div",
+                      {
+                        key: i,
+                        className:
+                          "border border-amber-100 rounded-xl p-3 bg-amber-50/40",
+                      },
+                      React.createElement(
+                        "p",
+                        { className: "text-[11px] text-amber-700 font-semibold mb-1" },
+                        o.sheet,
+                        " \u00b7 ",
+                        o.address,
+                        " \u00b7 ",
+                        o.optType
+                      ),
+                      React.createElement(
+                        "p",
+                        { className: "mb-1" },
+                        o.message
+                      ),
+                      React.createElement(
+                        "pre",
+                        {
+                          className:
+                            "bg-white rounded px-2 py-1 mb-1 border border-slate-100 overflow-x-auto",
+                        },
+                        "=" + o.formula
+                      ),
+                      React.createElement(
+                        "p",
+                        { className: "text-[11px] text-slate-500" },
+                        o.hint
+                      )
+                    )
+                  )
+                ),
+
+              activeTab === "formulas" &&
+                React.createElement(
+                  "div",
+                  { className: "max-h-[420px] overflow-auto text-xs" },
+                  analysis.formulas.length === 0 &&
+                    React.createElement(
+                      "p",
+                      { className: "text-slate-500" },
+                      "Aucune formule trouvée dans ce classeur."
+                    ),
+                  analysis.formulas.map((f, i) =>
+                    React.createElement(
+                      "div",
+                      {
+                        key: i,
+                        className:
+                          "border-b border-slate-100 py-1.5 flex justify-between gap-3",
+                      },
+                      React.createElement(
+                        "div",
+                        null,
+                        React.createElement(
+                          "p",
+                          { className: "font-medium text-slate-700" },
+                          f.sheet,
+                          " \u00b7 ",
+                          f.address
+                        ),
+                        React.createElement(
+                          "pre",
+                          {
+                            className:
+                              "bg-slate-50 rounded px-2 py-1 mt-1 overflow-x-auto",
+                          },
+                          "=" + f.formula
+                        )
+                      ),
+                      f.value &&
+                        React.createElement(
+                          "span",
+                          {
+                            className:
+                              "shrink-0 self-start text-[11px] text-slate-500",
+                          },
+                          "Valeur: ",
+                          f.value
+                        )
+                    )
+                  )
+                )
+            )
+        )
+      );
+    }
+
+    ReactDOM.createRoot(document.getElementById("root")).render(
+      React.createElement(App)
+    );
+  </script>
+</body>
+</html>
